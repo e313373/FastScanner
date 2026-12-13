@@ -10,6 +10,68 @@ fraction of a second. A console version, `fsscan.exe`, gives the same data to sc
 - **Download:** `FastScanner.exe` and `fsscan.exe` from the Releases page; no installer, no
   dependencies. Windows SmartScreen may warn on first start because the files are not signed.
 
+## Performance
+Measured on one machine: Intel Core i5-13600KF, Windows 11; C: is an NVMe SSD, D: and G: are SATA
+SSDs. Warm cache unless noted, as administrator. Ranges are the spread of repeated runs.
+
+**Whole drive, C: (NVMe, about 2 million files and folders, December 2026)**
+
+| Scan | Time |
+|---|---|
+| First scan: whole $MFT read directly (2.4 GB of records) | 3.5-3.7 s |
+| Repeat scan: snapshot + USN change journal | 0.24-0.58 s (depends on how much changed) |
+| Whole $MFT read through NTFS (fallback for volumes that refuse raw reads) | 5.6-5.7 s |
+| `fsscan list C:\ --format tsv` to a file: 1.64 million lines, 196 MB | 0.8 s including the scan |
+
+**Comparison with other tools, C: (1.36 million files, September 2026)**
+
+| Tool | Time |
+|---|---|
+| **FastScanner, MFT mode** | **2.7-2.8 s** |
+| FastScanner, folder walk (no admin rights) | 3.9-8.6 s |
+| dua-cli 2.45 | 5.6-6.9 s |
+| WizTree 4.33 (`/export`, start to CSV written) | 9.5-16.1 s |
+| gdu 5.37 | 9.6-11.5 s |
+| robocopy `/L /E /MT:16` | 13.2 s |
+| dust 1.2.6 | 32.3-32.7 s |
+| .NET `EnumerateFileSystemInfos` | 44.0 s |
+| Scanner 2.13 (2012) | 50.5 s |
+| `cmd dir /s /a /b` | 83.1 s |
+| PowerShell `Get-ChildItem -Recurse -Force` | 124.2 s |
+
+The tools also report different totals for the same drive (from 324 GiB to 448 GB): stale sizes in
+directory indexes, hard links counted once or per link, NTFS system files counted or not. The MFT
+mode reads each file's own record, so its sizes are exact (see "Accuracy" below).
+
+**SATA SSD drives**
+
+| Drive | Scan | Time |
+|---|---|---|
+| G: (477 thousand files, September 2026) | whole $MFT read, before / after skipping free records | 6.9-11.2 s / 5.8 s |
+| G: | repeat scan: snapshot + journal | 0.08 s |
+| G: | folder walk, before / after the hybrid subfolder opening | 2.40 s / 1.85 s |
+| D: (216 thousand files and folders, December 2026) | whole $MFT through NTFS (raw reads refused there) | 1.15 s (0.95 s of it reading) |
+| D: | repeat scan: snapshot + journal | 0.02 s |
+
+**One folder instead of a drive, fsscan (C:\Users, 1.1 million files)**
+
+| Command | Time |
+|---|---|
+| `fsscan find C:\Users "*.exe" --min-size 100MB` (MFT, subtree of the drive's snapshot) | 0.24 s |
+| the same with `--no-mft` (folder walk; directory cache state not controlled) | 19 s |
+
+Both runs found the same 59 files.
+
+What the speed comes from (details and profiles in `docs/research.md`):
+- **One sequential read instead of a million folder opens.** The walk spends 94-97 % of its time in
+  the kernel and file system filters (about 70 us per folder) and stops scaling at 8-12 threads; the
+  MFT read runs at the device's speed (about 690-760 MB/s on C:), and parsing all records costs about
+  0.2 s of CPU in total.
+- **Reading less.** Free MFT records are skipped using the $MFT bitmap (G: 6.9 -> 5.8 s), and repeat
+  scans read only the records the USN journal names (C: about 3 s -> 0.2-0.6 s).
+- **Compact data.** 40 bytes per tree node, parallel sorting, Direct2D rendering with caching.
+- Assembly would not help: user-mode code is under 10 % of the time.
+
 ## Running
 `FastScanner.exe` scans all local drives in parallel and shows the "Summary".
 `FastScanner.exe "D:\Games"` opens a folder or a drive right away.
@@ -82,10 +144,7 @@ fsscan find C:\Users "*.log" --newer 7d --format tsv
 fsscan list D:\Projects --min-size 100MB --format csv > big.csv
 ```
 
-Measured 2026-12-12 (as administrator, C:, 2.0 million nodes, snapshot + journal): `top C:\` 0.25 s;
-`find C:\Users "*.exe" --min-size 100MB` 0.24 s (19 s with `--no-mft`, same matches);
-`list C:\ --format tsv` to a file: 1.64 million lines, 196 MB, 0.8 s including the scan.
-Size history (`record` / `growth` commands) is not implemented yet.
+Timings: see Performance above. Size history (`record` / `growth` commands) is not implemented yet.
 
 ## Two ways to scan
 **MFT read (fast mode, `src\mft.cpp`).** For a full scan of an NTFS drive root the program opens the
@@ -169,10 +228,6 @@ read or write.
 - A file with several hard links (WinSxS, Edge, WindowsApps) is counted in every folder where it is
   visible, in both modes, so the MFT total is slightly larger than the space Windows reports as used.
 - The MFT mode shows the NTFS system files ($MFT, $LogFile, $Extend...) - that space is really used.
-
-## Why it is fast
-- In MFT mode: one sequential read of the table instead of hundreds of thousands of folder opens.
-- Compact tree storage (40 bytes per object), parallel sorting, Direct2D rendering with caching.
 
 ## Building and debugging
 `build.bat` (needs MSVC Build Tools + Windows SDK) builds `build\bench.exe`, `fsscan.exe` and
