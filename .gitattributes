@@ -1,0 +1,4 @@
+# cmd.exe misreads labels and goto in batch files with LF line endings:
+# check them out with CRLF on every machine (and in GitHub's zip download).
+*.cmd text eol=crlf
+*.bat text eol=crlf

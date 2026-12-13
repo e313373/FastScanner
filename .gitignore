@@ -1,0 +1,9 @@
+build/
+*.exe
+*.obj
+*.res
+*.pdb
+.superpowers/
+# Local notes with machine-specific details: not published.
+docs/cli-findings.md
+photo_*.jpg
