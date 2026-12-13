@@ -9,11 +9,16 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <cwchar>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -24,6 +29,7 @@
 namespace {
 
 constexpr int kExitOk = 0, kExitUsage = 1, kExitScan = 2;
+constexpr wchar_t kVersion[] = L"1.1.0";  // also in mcpb/manifest.json and server.json; CI checks the tag
 
 const wchar_t kHelp[] =
     L"fsscan - fast disk usage scanner (FastScanner engine), console front-end for scripts and models.\n"
@@ -33,7 +39,8 @@ const wchar_t kHelp[] =
     L"  fsscan find <path> <mask> [<mask>...] [--min-size SIZE] [--newer AGE] [--older AGE]\n"
     L"              [--dirs] [--sort size|path|none] [--limit N]\n"
     L"  fsscan list <path> [--min-size SIZE]\n"
-    L"  fsscan --help\n"
+    L"  fsscan mcp       MCP server on stdio for AI agents (see MCP SERVER)\n"
+    L"  fsscan --help | --version\n"
     L"\n"
     L"COMMANDS\n"
     L"  top   Folders under <path> by size, largest first, as a tree down to --depth levels\n"
@@ -98,6 +105,14 @@ const wchar_t kHelp[] =
     L"  decodes captured text with the console code page: use --format json, or set\n"
     L"  [Console]::OutputEncoding = [Text.Encoding]::UTF8 before reading tsv/csv/table.\n"
     L"\n"
+    L"MCP SERVER\n"
+    L"  'fsscan mcp' speaks the Model Context Protocol on stdin/stdout (JSON-RPC, one message per\n"
+    L"  line; logs on stderr). It opens no network port and runs only while the agent that\n"
+    L"  started it runs. Tools: disk_usage_top, find_files, list_files - the same data as the\n"
+    L"  commands above, as JSON, read-only. Add it to an MCP client as the command\n"
+    L"  <folder>\\fsscan.exe with the argument mcp. The fast MFT mode needs the client to run\n"
+    L"  as administrator; otherwise the tools walk folders.\n"
+    L"\n"
     L"EXAMPLES\n"
     L"  fsscan top C:\\ --depth 2 --min 1GB\n"
     L"  fsscan top C:\\Users --depth 3 --min 500MB --limit 10 --format json\n"
@@ -118,8 +133,14 @@ public:
         if (!h_ || h_ == INVALID_HANDLE_VALUE) broken_ = true;
         else console_ = GetConsoleMode(h_, &mode) != 0;
     }
+    // Collects the text in `sink` instead of writing it (the MCP server).
+    explicit Out(std::wstring* sink) : h_(nullptr), sink_(sink) {}
     ~Out() { flush(); }
     void put(std::wstring_view s) {
+        if (sink_) {
+            sink_->append(s);
+            return;
+        }
         if (broken_) return;
         if (console_) {
             wbuf_.append(s);
@@ -130,6 +151,7 @@ public:
         }
     }
     void flush() {
+        if (sink_) return;
         if (broken_) {
             wbuf_.clear();
             bbuf_.clear();
@@ -194,6 +216,7 @@ private:
     }
 
     HANDLE h_;
+    std::wstring* sink_ = nullptr;
     bool console_ = false;
     bool broken_ = false;
     std::wstring wbuf_;
@@ -454,6 +477,7 @@ struct Options {
     Sort sort = Sort::Size;
     Fmt fmt = Fmt::Table;
     bool header = true, noMft = false, full = false, quiet = false;
+    uint64_t maxRows = 0;  // top / list: stop after this many rows ("truncated"); 0 = all. MCP only
 };
 
 // Returns -1 to go on, otherwise the exit code (help printed or usage error).
@@ -612,9 +636,15 @@ struct Scan {
     std::wstring mode;
     double seconds = 0;
     std::vector<std::wstring> notes;
+    std::wstring error;  // why DoScan returned false
     bool quiet = false;
 
     ~Scan() { join(); }
+    bool fail(const std::wstring& why) {
+        error = why;
+        ErrLine(why);
+        return false;
+    }
     void join() {
         if (worker.joinable()) worker.join();
     }
@@ -700,10 +730,7 @@ bool DoScan(const Options& o, const std::wstring& path, Scan& s) {
         opt.allowMft = true;
         opt.allowWalk = isRoot;  // a drive root may fall back inside the engine
         s.start(drive, opt, threads);
-        if (s.prog->cancel) {
-            ErrLine(L"cancelled");
-            return false;
-        }
+        if (s.prog->cancel) return s.fail(L"cancelled");
         if (s.prog->usedMft) {
             if (!isRoot && !ResolveInDrive(*s.tree, path, s.root)) {
                 s.note(path + L" is not a plain folder in the MFT of " + dl +
@@ -726,12 +753,27 @@ bool DoScan(const Options& o, const std::wstring& path, Scan& s) {
     static const wchar_t* kModes[] = {L"dir-walk", L"MFT", L"MFT-incremental"};
     int m = s.prog->mode.load();
     s.mode = kModes[m >= 0 && m <= 2 ? m : 0];
-    if (s.prog->cancel) {
-        ErrLine(L"cancelled");
+    if (s.prog->cancel) return s.fail(L"cancelled");
+    if (s.tree->at(s.root).flags & NF_ERROR) return s.fail(L"cannot read " + path);
+    return true;
+}
+
+// Resolves the path argument and checks that it is an existing folder;
+// on failure `err` says why and `code` is the exit code.
+bool CheckFolder(const std::wstring& arg, std::wstring& path, std::wstring& err, int& code) {
+    if (!NormalizePath(arg, path, err)) {
+        code = kExitUsage;
         return false;
     }
-    if (s.tree->at(s.root).flags & NF_ERROR) {
-        ErrLine(L"cannot read " + path);
+    DWORD attr = GetFileAttributesW(LongPath(path).c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        err = L"cannot open " + path + L": " + SysMessage(GetLastError());
+        code = kExitScan;
+        return false;
+    }
+    if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        err = path + L" is a file, not a folder";
+        code = kExitScan;
         return false;
     }
     return true;
@@ -899,10 +941,10 @@ void ForEachBelow(const Tree& t, uint32_t root, F&& fn) {
 // Commands; each returns the number of rows written
 // ---------------------------------------------------------------------------
 
-uint64_t CmdTop(const Options& o, const Scan& s) {
+uint64_t CmdTop(Out& out, const Options& o, const Scan& s) {
     const Tree& t = *s.tree;
-    Out& out = StdOut();
     const bool table = o.fmt == Fmt::Table;
+    bool truncated = false;
     Rows rows(out, o.fmt, o.header, {L"size", L"files", L"depth", L"type", L"path"});
     if (table) {
         if (o.header) out.put(PadLeft(L"SIZE", 10) + L"  " + PadLeft(L"FILES", 12) + L"  PATH\n");
@@ -937,13 +979,17 @@ uint64_t CmdTop(const Options& o, const Scan& s) {
     auto rec = [&](auto&& self, uint32_t dir, uint64_t depth) -> void {
         const Node& d = t.at(dir);
         uint64_t shown = 0;
-        for (uint32_t k = 0; k < d.childCount && !out.broken(); ++k) {
+        for (uint32_t k = 0; k < d.childCount && !out.broken() && !truncated; ++k) {
             uint32_t ci = d.firstChild + k;
             const Node& c = t.at(ci);
             if (c.flags & (NF_DELETED | NF_FREE)) continue;
             if (c.size < o.minSize) continue;
             if (!c.isDir() && !o.files) continue;
             if (o.limit && shown >= o.limit) break;
+            if (o.maxRows && count >= o.maxRows) {
+                truncated = true;
+                break;
+            }
             ++shown;
             size_t len = path.size();
             if (path.back() != L'\\') path.push_back(L'\\');
@@ -954,13 +1000,12 @@ uint64_t CmdTop(const Options& o, const Scan& s) {
         }
     };
     if (o.depth > 0) rec(rec, s.root, 0);
-    if (!table) rows.end();
+    if (!table) rows.end(truncated ? L",\"truncated\":true" : L"");
     return count;
 }
 
-uint64_t CmdFind(const Options& o, const Scan& s) {
+uint64_t CmdFind(Out& out, const Options& o, const Scan& s) {
     const Tree& t = *s.tree;
-    Out& out = StdOut();
     std::vector<std::wstring> masks;
     for (size_t i = 1; i < o.pos.size(); ++i) {
         std::wstring m = o.pos[i];
@@ -1042,16 +1087,18 @@ uint64_t CmdFind(const Options& o, const Scan& s) {
             rows.endRow();
         }
     }
-    if (!table) rows.end(L",\"matches\":" + std::to_wstring(matches));
+    if (!table)
+        rows.end(L",\"matches\":" + std::to_wstring(matches) +
+                 (timed ? L",\"time_unreadable\":" + std::to_wstring(statFailed) : L""));
     if (!o.quiet && found.size() < matches)
         ErrLine(L"note: showing " + std::to_wstring(found.size()) + L" of " + std::to_wstring(matches) + L" matches (--limit)");
     return found.size();
 }
 
-uint64_t CmdList(const Options& o, const Scan& s) {
+uint64_t CmdList(Out& out, const Options& o, const Scan& s) {
     const Tree& t = *s.tree;
-    Out& out = StdOut();
     const bool table = o.fmt == Fmt::Table;
+    bool truncated = false;
     Rows rows(out, o.fmt, o.header, {L"size", L"path"});
     if (table) {
         if (o.header) out.put(PadLeft(L"SIZE", 10) + L"  PATH\n");
@@ -1061,6 +1108,10 @@ uint64_t CmdList(const Options& o, const Scan& s) {
     uint64_t count = 0;
     ForEachBelow(t, s.root, [&](uint32_t, const Node& n, const std::wstring& path) {
         if (n.isDir() || n.size < o.minSize) return true;
+        if (o.maxRows && count >= o.maxRows) {
+            truncated = true;
+            return false;
+        }
         ++count;
         if (table) {
             out.put(PadLeft(Human(n.size), 10) + L"  " + path + L"\n");
@@ -1071,13 +1122,691 @@ uint64_t CmdList(const Options& o, const Scan& s) {
         }
         return !out.broken();
     });
-    if (!table) rows.end();
+    if (!table) rows.end(truncated ? L",\"truncated\":true" : L"");
     return count;
+}
+
+// ---------------------------------------------------------------------------
+// MCP server: `fsscan mcp` speaks the Model Context Protocol over stdio:
+// JSON-RPC 2.0, one UTF-8 message per line on stdin / stdout, logs on stderr
+// only. Tools: disk_usage_top, find_files, list_files (read-only).
+// Both protocol eras are served: the `initialize` handshake (2024-11-05 ..
+// 2025-11-25) and per-request `_meta` versions with `server/discover`
+// (2026-07-28). Each call scans afresh and frees the tree afterwards, so the
+// idle server holds no scan in memory.
+// ---------------------------------------------------------------------------
+
+constexpr char kModernVersion[] = "2026-07-28";
+const char* const kLegacyVersions[] = {"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"};
+
+std::string ToUtf8(std::wstring_view w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string s((size_t)std::max(n, 0), '\0');
+    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+std::wstring FromUtf8(std::string_view s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    std::wstring w((size_t)std::max(n, 0), L'\0');
+    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
+    return w;
+}
+
+struct JVal {
+    enum Type { Null, Bool, Num, Str, Arr, Obj } t = Null;
+    bool b = false;
+    double n = 0;
+    std::string s;  // Str: the decoded UTF-8 text; Num: the literal as written (to echo ids)
+    std::vector<JVal> a;
+    std::vector<std::pair<std::string, JVal>> o;
+    const JVal* get(std::string_view k) const {
+        if (t != Obj) return nullptr;
+        for (auto& kv : o)
+            if (kv.first == k) return &kv.second;
+        return nullptr;
+    }
+};
+
+class JParser {
+public:
+    explicit JParser(std::string_view s) : s_(s) {}
+    bool parse(JVal& v) {
+        ws();
+        if (!value(v, 0)) return false;
+        ws();
+        return i_ == s_.size();
+    }
+
+private:
+    void ws() {
+        while (i_ < s_.size() && (s_[i_] == ' ' || s_[i_] == '\t' || s_[i_] == '\n' || s_[i_] == '\r')) ++i_;
+    }
+    bool lit(const char* w) {
+        size_t n = strlen(w);
+        if (s_.substr(i_, n) != w) return false;
+        i_ += n;
+        return true;
+    }
+    bool value(JVal& v, int depth) {
+        if (depth > 64 || i_ >= s_.size()) return false;
+        const char c = s_[i_];
+        if (c == '{' || c == '[') {
+            const bool obj = c == '{';
+            v.t = obj ? JVal::Obj : JVal::Arr;
+            ++i_;
+            ws();
+            if (i_ < s_.size() && s_[i_] == (obj ? '}' : ']')) {
+                ++i_;
+                return true;
+            }
+            for (;;) {
+                ws();
+                JVal x;
+                if (obj) {
+                    std::string k;
+                    if (!str(k)) return false;
+                    ws();
+                    if (i_ >= s_.size() || s_[i_] != ':') return false;
+                    ++i_;
+                    ws();
+                    if (!value(x, depth + 1)) return false;
+                    v.o.emplace_back(std::move(k), std::move(x));
+                } else {
+                    if (!value(x, depth + 1)) return false;
+                    v.a.push_back(std::move(x));
+                }
+                ws();
+                if (i_ >= s_.size()) return false;
+                if (s_[i_] == ',') {
+                    ++i_;
+                    continue;
+                }
+                if (s_[i_] == (obj ? '}' : ']')) {
+                    ++i_;
+                    return true;
+                }
+                return false;
+            }
+        }
+        if (c == '"') {
+            v.t = JVal::Str;
+            return str(v.s);
+        }
+        if (c == 't') {
+            v.t = JVal::Bool;
+            v.b = true;
+            return lit("true");
+        }
+        if (c == 'f') {
+            v.t = JVal::Bool;
+            return lit("false");
+        }
+        if (c == 'n') return lit("null");
+        const size_t st = i_;
+        if (s_[i_] == '-') ++i_;
+        while (i_ < s_.size() && (isdigit((unsigned char)s_[i_]) || s_[i_] == '.' || s_[i_] == 'e' || s_[i_] == 'E' ||
+                                  s_[i_] == '+' || s_[i_] == '-'))
+            ++i_;
+        if (i_ == st) return false;
+        v.t = JVal::Num;
+        v.s.assign(s_.substr(st, i_ - st));
+        char* end = nullptr;
+        v.n = strtod(v.s.c_str(), &end);
+        return end && *end == 0;
+    }
+    bool hex4(uint32_t& u) {
+        if (i_ + 4 > s_.size()) return false;
+        u = 0;
+        for (int k = 0; k < 4; ++k) {
+            char h = s_[i_++];
+            u <<= 4;
+            if (h >= '0' && h <= '9') u |= (uint32_t)(h - '0');
+            else if (h >= 'a' && h <= 'f') u |= (uint32_t)(h - 'a' + 10);
+            else if (h >= 'A' && h <= 'F') u |= (uint32_t)(h - 'A' + 10);
+            else return false;
+        }
+        return true;
+    }
+    static void put(std::string& o, uint32_t u) {
+        if (u < 0x80) {
+            o.push_back((char)u);
+        } else if (u < 0x800) {
+            o.push_back((char)(0xC0 | (u >> 6)));
+            o.push_back((char)(0x80 | (u & 0x3F)));
+        } else if (u < 0x10000) {
+            o.push_back((char)(0xE0 | (u >> 12)));
+            o.push_back((char)(0x80 | ((u >> 6) & 0x3F)));
+            o.push_back((char)(0x80 | (u & 0x3F)));
+        } else {
+            o.push_back((char)(0xF0 | (u >> 18)));
+            o.push_back((char)(0x80 | ((u >> 12) & 0x3F)));
+            o.push_back((char)(0x80 | ((u >> 6) & 0x3F)));
+            o.push_back((char)(0x80 | (u & 0x3F)));
+        }
+    }
+    bool str(std::string& out) {
+        if (i_ >= s_.size() || s_[i_] != '"') return false;
+        ++i_;
+        while (i_ < s_.size()) {
+            const unsigned char c = (unsigned char)s_[i_++];
+            if (c == '"') return true;
+            if (c < 0x20) return false;
+            if (c != '\\') {
+                out.push_back((char)c);
+                continue;
+            }
+            if (i_ >= s_.size()) return false;
+            switch (s_[i_++]) {
+                case '"': out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/': out.push_back('/'); break;
+                case 'b': out.push_back('\b'); break;
+                case 'f': out.push_back('\f'); break;
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case 't': out.push_back('\t'); break;
+                case 'u': {
+                    uint32_t u;
+                    if (!hex4(u)) return false;
+                    if (u >= 0xD800 && u <= 0xDBFF && i_ + 1 < s_.size() && s_[i_] == '\\' && s_[i_ + 1] == 'u') {
+                        const size_t save = i_;
+                        i_ += 2;
+                        uint32_t lo;
+                        if (hex4(lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+                            u = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00);
+                        } else {
+                            i_ = save;
+                            u = 0xFFFD;
+                        }
+                    } else if (u >= 0xD800 && u <= 0xDFFF) {
+                        u = 0xFFFD;
+                    }
+                    put(out, u);
+                    break;
+                }
+                default: return false;
+            }
+        }
+        return false;
+    }
+
+    std::string_view s_;
+    size_t i_ = 0;
+};
+
+// Appends `s` (UTF-8) as a JSON string; control characters escaped, so the
+// result never contains a raw newline.
+void JEsc(std::string& o, std::string_view s) {
+    o.push_back('"');
+    for (char ch : s) {
+        const unsigned char c = (unsigned char)ch;
+        if (c == '"') o += "\\\"";
+        else if (c == '\\') o += "\\\\";
+        else if (c == '\n') o += "\\n";
+        else if (c == '\r') o += "\\r";
+        else if (c == '\t') o += "\\t";
+        else if (c < 0x20) {
+            char b[8];
+            snprintf(b, sizeof b, "\\u%04x", c);
+            o += b;
+        } else {
+            o.push_back(ch);
+        }
+    }
+    o.push_back('"');
+}
+
+// The request id as JSON text, echoed back verbatim.
+std::string IdText(const JVal* id) {
+    if (!id) return "null";
+    if (id->t == JVal::Num) return id->s;
+    if (id->t == JVal::Str) {
+        std::string o;
+        JEsc(o, id->s);
+        return o;
+    }
+    return "null";
+}
+
+void SendLine(const std::string& msg) {
+    static HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    std::string line = msg;
+    line.push_back('\n');
+    const char* p = line.data();
+    size_t left = line.size();
+    while (left) {
+        DWORD done = 0;
+        if (!WriteFile(h, p, (DWORD)std::min<size_t>(left, 1u << 20), &done, nullptr) || !done) return;
+        p += done;
+        left -= done;
+    }
+}
+
+void SendResult(const std::string& id, const std::string& result) {
+    SendLine("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":" + result + "}");
+}
+
+void SendError(const std::string& id, int code, const std::string& message, const std::string& data = "") {
+    std::string m;
+    JEsc(m, message);
+    SendLine("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"error\":{\"code\":" + std::to_string(code) + ",\"message\":" + m +
+             (data.empty() ? "" : ",\"data\":" + data) + "}}");
+}
+
+void McpLog(const std::wstring& s) { ErrLine(L"mcp: " + s); }
+
+// Written with one string per line; Minify() drops the line breaks and the
+// indentation, never anything inside a string.
+const char kToolsJson[] = R"JSON([
+  {"name":"disk_usage_top","title":"Disk usage by folder",
+   "description":"Show which folders take the most disk space under a folder or drive, largest first, as a tree. Use it for questions like 'what is filling my disk' or to find big folders to clean up. The first item is the folder itself with its total. Sizes are bytes allocated on disk; a folder's size and file count cover its whole subtree. Read-only: it never changes or deletes anything. As administrator on a local NTFS drive it reads the master file table (a whole drive in seconds); otherwise it walks the folders, which is slower - the 'mode' and 'notes' fields say which happened.",
+   "inputSchema":{"type":"object","properties":{
+     "path":{"type":"string","description":"Absolute folder or drive root, e.g. C:\\ or D:\\Projects"},
+     "depth":{"type":"integer","minimum":0,"maximum":6,"default":2,"description":"How many levels below path to show"},
+     "min_size":{"type":"string","description":"Leave out entries smaller than this: bytes, or 500MB, 1.5GB (1024-based). Default 0"},
+     "limit":{"type":"integer","minimum":1,"maximum":1000,"default":15,"description":"At most this many largest entries per folder"},
+     "include_files":{"type":"boolean","default":false,"description":"Also show files next to folders (e.g. pagefile.sys at C:\\)"}},
+    "required":["path"],"additionalProperties":false},
+   "annotations":{"title":"Disk usage by folder","readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
+  {"name":"find_files","title":"Find files by name, size and age",
+   "description":"Find files (or folders) under a folder or drive whose NAME matches any of the patterns (* and ?, case-insensitive; a pattern without wildcards is an exact name; the path is not matched), largest first. Filters: minimum size, modified within or before an age. Use it to locate big ISO / VHDX / log / video files, old downloads, or every node_modules folder. Read-only. Result items: size (bytes on disk), files, type, path, and modified (UTC) when an age filter is given; 'matches' is the count before the limit.",
+   "inputSchema":{"type":"object","properties":{
+     "path":{"type":"string","description":"Absolute folder or drive root to search, e.g. C:\\ or C:\\Users"},
+     "patterns":{"type":"array","items":{"type":"string"},"minItems":1,"description":"Name patterns, e.g. [\"*.iso\", \"*.vhdx\"] or [\"node_modules\"]"},
+     "min_size":{"type":"string","description":"Only entries of at least this size: bytes, or 100MB, 2GB (1024-based)"},
+     "newer":{"type":"string","description":"Modified within this age: 30m, 12h, 7d, 2w, or a local date 2026-12-01"},
+     "older":{"type":"string","description":"Modified longer ago than this age: 30m, 12h, 7d, 2w, or a local date"},
+     "directories":{"type":"boolean","default":false,"description":"Match folders instead of files (folder size = whole subtree)"},
+     "sort":{"type":"string","enum":["size","path","none"],"default":"size","description":"Order of the results"},
+     "limit":{"type":"integer","minimum":1,"maximum":5000,"default":100,"description":"Return at most this many results"}},
+    "required":["path","patterns"],"additionalProperties":false},
+   "annotations":{"title":"Find files by name, size and age","readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},
+  {"name":"list_files","title":"List files with sizes",
+   "description":"List the files under a folder with their sizes in tree order (largest folders first). Prefer disk_usage_top or find_files for big trees; this returns at most 'limit' files and sets 'truncated' when there were more. Read-only.",
+   "inputSchema":{"type":"object","properties":{
+     "path":{"type":"string","description":"Absolute folder, e.g. D:\\Projects"},
+     "min_size":{"type":"string","description":"Only files of at least this size: bytes, or 100MB (1024-based)"},
+     "limit":{"type":"integer","minimum":1,"maximum":5000,"default":500,"description":"Return at most this many files"}},
+    "required":["path"],"additionalProperties":false},
+   "annotations":{"title":"List files with sizes","readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}}
+])JSON";
+
+const char kInstructions[] =
+    "Read-only disk usage tools for Windows. disk_usage_top shows what takes space, find_files locates files by "
+    "name, size and age, list_files gives a flat list. Paths must be absolute. Results are JSON; sizes are bytes "
+    "allocated on disk. 'mode' says whether the fast MFT read (needs the MCP client to run as administrator) or "
+    "the slower folder walk was used. The tools never delete anything; do not delete what they find without the "
+    "user's explicit confirmation.";
+
+std::string Minify(std::string_view s) {
+    std::string o;
+    bool inStr = false, esc = false, lineStart = false;
+    for (char c : s) {
+        if (inStr) {
+            o.push_back(c);
+            if (esc) esc = false;
+            else if (c == '\\') esc = true;
+            else if (c == '"') inStr = false;
+            continue;
+        }
+        if (c == '\n' || c == '\r') {
+            lineStart = true;
+            continue;
+        }
+        if (lineStart && c == ' ') continue;
+        lineStart = false;
+        if (c == '"') inStr = true;
+        o.push_back(c);
+    }
+    return o;
+}
+
+std::wstring W(const char* s) { return FromUtf8(s); }
+
+std::wstring ArgInt(const JVal* args, const char* key, uint64_t def, uint64_t lo, uint64_t hi, uint64_t& out) {
+    out = def;
+    const JVal* v = args ? args->get(key) : nullptr;
+    if (!v || v->t == JVal::Null) return {};
+    double d = v->n;
+    bool ok = v->t == JVal::Num;
+    if (v->t == JVal::Str) {
+        uint64_t x;
+        if (ParseCount(FromUtf8(v->s), x)) d = (double)x, ok = true;
+    }
+    if (!ok || d != std::floor(d) || d < (double)lo || d > (double)hi)
+        return L"'" + W(key) + L"' must be a whole number from " + std::to_wstring(lo) + L" to " + std::to_wstring(hi);
+    out = (uint64_t)d;
+    return {};
+}
+
+std::wstring ArgBool(const JVal* args, const char* key, bool& out) {
+    const JVal* v = args ? args->get(key) : nullptr;
+    if (!v || v->t == JVal::Null) return {};
+    if (v->t != JVal::Bool) return L"'" + W(key) + L"' must be true or false";
+    out = v->b;
+    return {};
+}
+
+std::wstring ArgSize(const JVal* args, const char* key, uint64_t& out) {
+    const JVal* v = args ? args->get(key) : nullptr;
+    if (!v || v->t == JVal::Null) return {};
+    if (v->t == JVal::Num && v->n >= 0 && v->n == std::floor(v->n) && v->n < 1.8e19) {
+        out = (uint64_t)v->n;
+        return {};
+    }
+    if (v->t == JVal::Str && ParseSize(FromUtf8(v->s), out)) return {};
+    return L"'" + W(key) + L"' must be a size such as 1024, 500MB or 1.5GB";
+}
+
+std::wstring ArgAge(const JVal* args, const char* key, bool& set, uint64_t& ft) {
+    const JVal* v = args ? args->get(key) : nullptr;
+    if (!v || v->t == JVal::Null) return {};
+    if (v->t == JVal::Str && ParseAge(FromUtf8(v->s), ft)) {
+        set = true;
+        return {};
+    }
+    return L"'" + W(key) + L"' must be an age such as 30m, 12h, 7d, 2w or a date 2026-12-01";
+}
+
+struct ToolResult {
+    std::wstring text;  // the JSON result, or the error for the model
+    bool isError = false;
+};
+
+// Runs one tool into `r`, using `s` for the scan (the caller destroys it after
+// the answer is sent: that waits for the MFT snapshot write). Returns false for
+// an unknown tool name.
+bool RunTool(const std::string& name, const JVal* args, Scan& s, ToolResult& r) {
+    static const struct {
+        const char* name;
+        const wchar_t* cmd;
+        std::vector<std::string> keys;
+    } kTools[] = {
+        {"disk_usage_top", L"top", {"path", "depth", "min_size", "limit", "include_files"}},
+        {"find_files", L"find", {"path", "patterns", "min_size", "newer", "older", "directories", "sort", "limit"}},
+        {"list_files", L"list", {"path", "min_size", "limit"}},
+    };
+    const auto* tool = std::find_if(std::begin(kTools), std::end(kTools), [&](const auto& t) { return name == t.name; });
+    if (tool == std::end(kTools)) return false;
+    auto fail = [&](const std::wstring& m) {
+        r.isError = true;
+        r.text = m;
+        return true;
+    };
+    if (args && args->t != JVal::Obj && args->t != JVal::Null) return fail(L"arguments must be a JSON object");
+    if (args && args->t == JVal::Obj) {
+        for (auto& kv : args->o) {
+            if (std::find(tool->keys.begin(), tool->keys.end(), kv.first) != tool->keys.end()) continue;
+            std::wstring known;
+            for (auto& k : tool->keys) known += (known.empty() ? L"" : L", ") + FromUtf8(k);
+            return fail(L"unknown argument '" + FromUtf8(kv.first) + L"'; " + FromUtf8(name) + L" takes: " + known);
+        }
+    }
+    Options o;
+    o.cmd = tool->cmd;
+    o.fmt = Fmt::Json;
+    o.quiet = true;
+    const JVal* p = args ? args->get("path") : nullptr;
+    if (!p || p->t != JVal::Str || p->s.empty())
+        return fail(L"'path' is required: an absolute folder or drive root such as C:\\ or D:\\Projects");
+    const std::wstring arg = FromUtf8(p->s);
+    const bool drive = arg.size() >= 2 && iswalpha(arg[0]) && arg[1] == L':' &&
+                       (arg.size() == 2 || arg[2] == L'\\' || arg[2] == L'/');
+    const bool unc = arg.rfind(L"\\\\", 0) == 0 || arg.rfind(L"//", 0) == 0;
+    if (!drive && !unc) return fail(L"'path' must be absolute (C:\\..., D:\\ or \\\\server\\share\\...), got: " + arg);
+    o.pos.push_back(arg);
+
+    std::wstring e;
+    if (!(e = ArgSize(args, "min_size", o.minSize)).empty()) return fail(e);
+    if (o.cmd == L"top") {
+        if (!(e = ArgInt(args, "depth", 2, 0, 6, o.depth)).empty()) return fail(e);
+        if (!(e = ArgInt(args, "limit", 15, 1, 1000, o.limit)).empty()) return fail(e);
+        if (!(e = ArgBool(args, "include_files", o.files)).empty()) return fail(e);
+        o.maxRows = 2000;
+    } else if (o.cmd == L"find") {
+        const JVal* pat = args->get("patterns");
+        if (pat && pat->t == JVal::Str) {
+            o.pos.push_back(FromUtf8(pat->s));
+        } else if (pat && pat->t == JVal::Arr) {
+            for (auto& x : pat->a) {
+                if (x.t != JVal::Str || x.s.empty()) return fail(L"'patterns' must be non-empty strings, e.g. [\"*.iso\"]");
+                o.pos.push_back(FromUtf8(x.s));
+            }
+        }
+        if (o.pos.size() < 2) return fail(L"'patterns' is required: at least one name pattern, e.g. [\"*.iso\"]");
+        if (!(e = ArgAge(args, "newer", o.newer, o.newerFt)).empty()) return fail(e);
+        if (!(e = ArgAge(args, "older", o.older, o.olderFt)).empty()) return fail(e);
+        if (!(e = ArgBool(args, "directories", o.dirs)).empty()) return fail(e);
+        if (!(e = ArgInt(args, "limit", 100, 1, 5000, o.limit)).empty()) return fail(e);
+        if (const JVal* so = args->get("sort"); so && so->t != JVal::Null) {
+            if (so->t == JVal::Str && so->s == "size") o.sort = Sort::Size;
+            else if (so->t == JVal::Str && so->s == "path") o.sort = Sort::Path;
+            else if (so->t == JVal::Str && so->s == "none") o.sort = Sort::None;
+            else return fail(L"'sort' must be size, path or none");
+        }
+    } else {
+        if (!(e = ArgInt(args, "limit", 500, 1, 5000, o.maxRows)).empty()) return fail(e);
+    }
+
+    std::wstring path, err;
+    int code = 0;
+    if (!CheckFolder(arg, path, err, code)) return fail(err);
+    if (!DoScan(o, path, s)) return fail(s.error.empty() ? L"the scan failed" : s.error);
+    std::wstring json;
+    Out cap(&json);
+    const uint64_t rows = o.cmd == L"top" ? CmdTop(cap, o, s) : o.cmd == L"find" ? CmdFind(cap, o, s) : CmdList(cap, o, s);
+    while (!json.empty() && (json.back() == L'\n' || json.back() == L'\r')) json.pop_back();
+    r.text = std::move(json);
+    wchar_t sec[32];
+    swprintf(sec, 32, L"%.2f", s.seconds);
+    McpLog(FromUtf8(name) + L" " + path + L": " + std::to_wstring(rows) + L" rows, " + s.mode + L", " + sec + L" s");
+    return true;
+}
+
+// Lines read from stdin by a reader thread, so that EOF and
+// notifications/cancelled are seen while a scan runs.
+struct Inbox {
+    std::mutex m;
+    std::condition_variable cv;
+    std::deque<std::string> q;
+    bool eof = false;
+    std::string current;    // id (as JSON text) of the request being served
+    std::string cancelled;  // id the client cancelled
+};
+
+void CancelScan() {
+    if (ScanProgress* p = g_scanning.load()) p->cancel = true;
+}
+
+void ReadStdin(Inbox* in) {
+    HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+    std::string buf;
+    char chunk[65536];
+    auto take = [&](std::string line) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.find_first_not_of(" \t") == std::string::npos) return;
+        // A cancellation acts on the running request at once.
+        if (line.find("notifications/cancelled") != std::string::npos) {
+            JVal v;
+            if (JParser(line).parse(v)) {
+                const JVal* meth = v.get("method");
+                const JVal* par = v.get("params");
+                if (meth && meth->s == "notifications/cancelled" && par) {
+                    std::string id = IdText(par->get("requestId"));
+                    std::lock_guard<std::mutex> g(in->m);
+                    if (id == in->current) {
+                        in->cancelled = id;
+                        CancelScan();
+                    }
+                    return;
+                }
+            }
+        }
+        std::lock_guard<std::mutex> g(in->m);
+        in->q.push_back(std::move(line));
+        in->cv.notify_one();
+    };
+    for (;;) {
+        DWORD got = 0;
+        if (!ReadFile(h, chunk, sizeof chunk, &got, nullptr) || got == 0) break;
+        buf.append(chunk, got);
+        size_t nl;
+        while ((nl = buf.find('\n')) != std::string::npos) {
+            take(buf.substr(0, nl));
+            buf.erase(0, nl + 1);
+        }
+    }
+    if (!buf.empty()) take(buf);
+    std::lock_guard<std::mutex> g(in->m);
+    in->eof = true;
+    CancelScan();  // the client went away: nobody waits for the answer
+    in->cv.notify_one();
+}
+
+void HandleMessage(const std::string& line, Inbox& in, const std::string& toolsJson) {
+    JVal msg;
+    if (!JParser(line).parse(msg)) {
+        McpLog(L"unparsable message: " + FromUtf8(line.substr(0, 200)));
+        return SendError("null", -32700, "Parse error");
+    }
+    if (msg.t != JVal::Obj) return SendError("null", -32600, "Invalid Request: not a JSON object");
+    const JVal* id = msg.get("id");
+    const JVal* method = msg.get("method");
+    const bool request = id && (id->t == JVal::Str || id->t == JVal::Num);
+    if (!method || method->t != JVal::Str) {
+        if (request) SendError(IdText(id), -32600, "Invalid Request: no method");
+        return;  // a response or garbage without an id: nothing to answer
+    }
+    if (!request) return;  // notifications: initialized, cancelled (see ReadStdin), others ignored
+    const std::string idText = IdText(id);
+    const std::string& m = method->s;
+    const JVal* params = msg.get("params");
+
+    // 2026-07-28: every request names its version in _meta.
+    bool modern = false;
+    if (const JVal* meta = params ? params->get("_meta") : nullptr) {
+        if (const JVal* pv = meta->get("io.modelcontextprotocol/protocolVersion"); pv && pv->t == JVal::Str) {
+            if (pv->s != kModernVersion) {
+                std::string data = "{\"supported\":[\"" + std::string(kModernVersion) + "\"],\"requested\":";
+                JEsc(data, pv->s);
+                return SendError(idText, -32022, "Unsupported protocol version", data + "}");
+            }
+            modern = true;
+        }
+    }
+    const std::string complete = modern ? "\"resultType\":\"complete\"," : "";
+    std::string serverInfo = "{\"name\":\"fsscan\",\"title\":\"Fast Scanner\",\"version\":";
+    JEsc(serverInfo, ToUtf8(kVersion));
+    serverInfo += "}";
+    std::string instructions;
+    JEsc(instructions, kInstructions);
+
+    if (m == "initialize") {
+        std::string want;
+        if (const JVal* pv = params ? params->get("protocolVersion") : nullptr; pv && pv->t == JVal::Str) want = pv->s;
+        std::string ver = kLegacyVersions[0];
+        for (const char* v : kLegacyVersions)
+            if (want == v) ver = v;
+        McpLog(L"initialize: client asked " + FromUtf8(want.empty() ? "(none)" : want) + L", using " + FromUtf8(ver));
+        std::string r = "{\"protocolVersion\":";
+        JEsc(r, ver);
+        r += ",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":" + serverInfo +
+             ",\"instructions\":" + instructions + "}";
+        return SendResult(idText, r);
+    }
+    if (m == "server/discover") {
+        McpLog(L"server/discover");
+        return SendResult(idText, "{\"resultType\":\"complete\",\"supportedVersions\":[\"" + std::string(kModernVersion) +
+                                      "\"],\"capabilities\":{\"tools\":{\"listChanged\":false}},\"instructions\":" +
+                                      instructions +
+                                      ",\"ttlMs\":3600000,\"cacheScope\":\"public\",\"_meta\":{\"io.modelcontextprotocol/"
+                                      "serverInfo\":" +
+                                      serverInfo + "}}");
+    }
+    if (m == "ping") return SendResult(idText, modern ? "{\"resultType\":\"complete\"}" : "{}");
+    if (m == "tools/list") {
+        return SendResult(idText, "{" + complete + (modern ? "\"ttlMs\":3600000,\"cacheScope\":\"public\"," : "") +
+                                      "\"tools\":" + toolsJson + "}");
+    }
+    if (m == "tools/call") {
+        const JVal* nm = params ? params->get("name") : nullptr;
+        if (!nm || nm->t != JVal::Str) return SendError(idText, -32602, "Invalid params: 'name' is required");
+        const JVal* args = params->get("arguments");
+        ToolResult r;
+        bool known;
+        {
+            Scan s;
+            {
+                std::lock_guard<std::mutex> g(in.m);
+                in.current = idText;
+                in.cancelled.clear();
+            }
+            known = RunTool(nm->s, args, s, r);
+            bool cancelled;
+            {
+                std::lock_guard<std::mutex> g(in.m);
+                cancelled = in.cancelled == idText;
+                in.current.clear();
+            }
+            if (!known) return SendError(idText, -32602, "Unknown tool: " + nm->s);
+            if (cancelled) {
+                McpLog(L"request " + FromUtf8(idText) + L" cancelled by the client: no answer sent");
+                return;
+            }
+            if (r.isError) McpLog(FromUtf8(nm->s) + L" failed: " + r.text);
+            std::string text;
+            JEsc(text, ToUtf8(r.text));
+            SendResult(idText, "{" + complete + "\"content\":[{\"type\":\"text\",\"text\":" + text +
+                                   "}],\"isError\":" + (r.isError ? "true" : "false") + "}");
+        }  // ~Scan: waits for the MFT snapshot write, after the answer is out
+        return;
+    }
+    McpLog(L"unknown method " + FromUtf8(m));
+    SendError(idText, -32601, "Method not found: " + m);
+}
+
+int RunMcp() {
+    InitUpcase();
+    SetConsoleCtrlHandler(CtrlHandler, TRUE);
+    const std::string toolsJson = Minify(kToolsJson);
+    DWORD mode;
+    if (GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mode))
+        McpLog(L"this is an MCP server for AI agents: it reads JSON-RPC messages on stdin (Ctrl+C or Ctrl+Z, Enter to quit). "
+               L"Add 'fsscan mcp' to your MCP client instead of running it by hand.");
+    McpLog(std::wstring(L"fsscan ") + kVersion + L" MCP server ready on stdio");
+    Inbox in;
+    std::thread reader(ReadStdin, &in);
+    reader.detach();  // ReadFile on stdin cannot be interrupted portably; the process exits without it
+    for (;;) {
+        std::string line;
+        {
+            std::unique_lock<std::mutex> g(in.m);
+            in.cv.wait(g, [&] { return !in.q.empty() || in.eof; });
+            if (in.q.empty()) break;
+            line = std::move(in.q.front());
+            in.q.pop_front();
+        }
+        HandleMessage(line, in, toolsJson);
+    }
+    McpLog(L"stdin closed, exiting");
+    return kExitOk;
 }
 
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 2 && (std::wstring(argv[1]) == L"--version" || std::wstring(argv[1]) == L"-V")) {
+        StdOut().put(std::wstring(L"fsscan ") + kVersion + L"\n");
+        StdOut().flush();
+        return kExitOk;
+    }
+    if (argc >= 2 && std::wstring(argv[1]) == L"mcp") {
+        if (argc > 2) return UsageError(L"'mcp' takes no arguments");
+        return RunMcp();
+    }
     Options o;
     if (int rc = ParseArgs(argc, argv, o); rc >= 0) {
         StdOut().flush();
@@ -1085,22 +1814,15 @@ int wmain(int argc, wchar_t** argv) {
         return rc;
     }
     std::wstring path, err;
-    if (!NormalizePath(o.pos[0], path, err)) return UsageError(err);
-    DWORD attr = GetFileAttributesW(LongPath(path).c_str());
-    if (attr == INVALID_FILE_ATTRIBUTES) {
-        ErrLine(L"cannot open " + path + L": " + SysMessage(GetLastError()));
-        return kExitScan;
-    }
-    if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
-        ErrLine(path + L" is a file, not a folder");
-        return kExitScan;
-    }
+    int code = 0;
+    if (!CheckFolder(o.pos[0], path, err, code)) return code == kExitUsage ? UsageError(err) : (ErrLine(err), code);
     InitUpcase();
     SetConsoleCtrlHandler(CtrlHandler, TRUE);
 
     Scan s;
     if (!DoScan(o, path, s)) return kExitScan;
-    uint64_t rows = o.cmd == L"top" ? CmdTop(o, s) : o.cmd == L"find" ? CmdFind(o, s) : CmdList(o, s);
+    Out& out = StdOut();
+    uint64_t rows = o.cmd == L"top" ? CmdTop(out, o, s) : o.cmd == L"find" ? CmdFind(out, o, s) : CmdList(out, o, s);
     StdOut().flush();
     if (!o.quiet) {
         const Node& r = s.tree->at(s.root);

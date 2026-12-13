@@ -19,6 +19,12 @@ through the slower folder walk.
   `FastScanner.exe`; no installer, no dependencies).
 - Or build from source: `build.bat` (MSVC Build Tools + Windows SDK).
 
+## As an MCP server
+If your client supports MCP, use `fsscan mcp` (stdio) instead of running commands: tools
+`disk_usage_top`, `find_files`, `list_files`, the same JSON as below. Claude Desktop: install the
+`fastscanner-<version>.mcpb` bundle from the Releases page. Other clients: command `<folder>\fsscan.exe`,
+argument `mcp`. Registry name: `io.github.e313373/fastscanner`.
+
 ## Use it
 Run it elevated (as administrator) when you can: it then reads the NTFS master file table, a whole
 drive in a few seconds and a repeat in under a second. Without admin rights it still works, slower,

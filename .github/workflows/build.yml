@@ -25,6 +25,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check version numbers
+        shell: pwsh
+        run: |
+          $src = [regex]::Match((Get-Content src\fsscan.cpp -Raw), 'kVersion\[\] = L"([^"]+)"').Groups[1].Value
+          $man = (Get-Content mcpb\manifest.json -Raw | ConvertFrom-Json).version
+          $srv = (Get-Content server.json -Raw | ConvertFrom-Json).version
+          "fsscan.cpp $src, mcpb/manifest.json $man, server.json $srv"
+          if (-not $src -or $src -ne $man -or $src -ne $srv) { throw "version numbers differ" }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$src") { throw "tag $env:GITHUB_REF_NAME does not match version $src" }
+
       - name: Build
         shell: cmd
         run: build.bat
@@ -38,6 +48,15 @@ jobs:
           "fsscan: mode=$($r.mode) files=$($r.total_files) size=$($r.total_size)"
           .\fsscan.exe find $env:GITHUB_WORKSPACE "*.cpp" --format json -q | ConvertFrom-Json | ForEach-Object { if ($_.count -lt 5) { throw "find found too few .cpp files" } }
 
+      - name: Test the MCP server
+        shell: pwsh
+        run: |
+          $u = Join-Path $env:RUNNER_TEMP ("mcp_" + [char]0x00E9 + [char]0x65E5)
+          New-Item -ItemType Directory -Force $u | Out-Null
+          Set-Content -Path (Join-Path $u "file.txt") -Value "x"
+          python -I tests\mcp_test.py "$env:GITHUB_WORKSPACE\fsscan.exe" "$env:GITHUB_WORKSPACE\src" $u
+          if ($LASTEXITCODE -ne 0) { throw "MCP protocol test failed" }
+
       - name: Package
         id: pkg
         shell: pwsh
@@ -48,6 +67,15 @@ jobs:
           Copy-Item FastScanner.exe, fsscan.exe, install.cmd, uninstall.cmd, LICENSE, README.md dist\FastScanner\
           Compress-Archive -Path dist\FastScanner -DestinationPath "dist\$name.zip"
           Copy-Item FastScanner.exe, fsscan.exe dist\
+          # MCP bundle: manifest.json + server\fsscan.exe + icon, packed and checked by the official CLI.
+          $v = (Get-Content mcpb\manifest.json -Raw | ConvertFrom-Json).version
+          New-Item -ItemType Directory -Force mcpb-stage\server | Out-Null
+          Copy-Item mcpb\manifest.json mcpb-stage\
+          Copy-Item fsscan.exe mcpb-stage\server\
+          Copy-Item icon_preview.png mcpb-stage\icon.png
+          Copy-Item LICENSE mcpb-stage\
+          npx -y @anthropic-ai/mcpb@2.1.2 pack mcpb-stage "dist\fastscanner-$v.mcpb"
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path "dist\fastscanner-$v.mcpb")) { throw "mcpb pack failed" }
           Get-ChildItem dist -File | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_.FullName).Hash.ToLower(), $_.Name } | Tee-Object dist\SHA256SUMS.txt
           "name=$name" >> $env:GITHUB_OUTPUT
 
@@ -58,6 +86,7 @@ jobs:
         with:
           subject-path: |
             dist/*.zip
+            dist/*.mcpb
             dist/FastScanner.exe
             dist/fsscan.exe
 
@@ -66,6 +95,7 @@ jobs:
           name: ${{ steps.pkg.outputs.name }}
           path: |
             dist/*.zip
+            dist/*.mcpb
             dist/FastScanner.exe
             dist/fsscan.exe
             dist/SHA256SUMS.txt

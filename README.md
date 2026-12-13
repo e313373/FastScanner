@@ -149,6 +149,40 @@ fsscan list D:\Projects --min-size 100MB --format csv > big.csv
 
 Timings: see Performance above. Size history (`record` / `growth` commands) is not implemented yet.
 
+## MCP server for AI agents
+`fsscan mcp` turns the same engine into an MCP (Model Context Protocol) server, so AI agents such as
+Claude Desktop, Claude Code or Cursor can call it as a tool. It talks over stdin/stdout only: no
+network port is opened, nothing runs in the background, and the process exists only while the agent
+that started it runs. The tools only read; they never change or delete anything.
+
+| Tool | What it returns |
+|---|---|
+| `disk_usage_top` | the largest folders under a folder or drive, as a tree (`path`, `depth` 0-6, `min_size`, `limit` per folder, `include_files`) |
+| `find_files` | files or folders by name pattern, largest first (`path`, `patterns`, `min_size`, `newer`, `older`, `directories`, `sort`, `limit`) |
+| `list_files` | files with their sizes, at most `limit` (default 500), marked `truncated` when there were more |
+
+Results are the same JSON as `--format json`. Paths must be absolute.
+
+**Install in Claude Desktop:** download `fastscanner-<version>.mcpb` from the Releases page and open
+it (or drag it into Settings -> Extensions). **Any other MCP client:** point it at `fsscan.exe` with
+the argument `mcp`, for example in `claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "fastscanner": { "command": "C:\\Tools\\FastScanner\\fsscan.exe", "args": ["mcp"] }
+  }
+}
+```
+
+or for Claude Code: `claude mcp add fastscanner -- C:\Tools\FastScanner\fsscan.exe mcp`.
+
+The fast MFT mode needs administrator rights, and an MCP server runs with the rights of the agent
+that starts it: start the agent as administrator to get it. Otherwise the tools walk the folders
+(slower; the `mode` and `notes` fields say so). The server speaks both the `initialize` handshake
+(protocol 2024-11-05 to 2025-11-25) and the per-request versions of 2026-07-28;
+`tests/mcp_test.py` checks the protocol on every build.
+
 ## Two ways to scan
 **MFT read (fast mode, `src\mft.cpp`).** For a full scan of an NTFS drive root the program opens the
 volume (`\\.\C:`) and reads the master file table $MFT directly: in 256 KB blocks (at least one

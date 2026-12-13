@@ -1,0 +1,48 @@
+{
+  "manifest_version": "0.3",
+  "name": "fastscanner",
+  "display_name": "Fast Scanner",
+  "version": "1.1.0",
+  "description": "Read-only disk usage tools for Windows: largest folders, find files by name, size and age, list files with sizes.",
+  "long_description": "Fast Scanner answers 'what is filling this disk?' in seconds. disk_usage_top shows the largest folders under a folder or drive as a tree, find_files finds files or folders by name pattern, minimum size and age, list_files lists files with their sizes. Run as administrator on a local NTFS drive, it reads the master file table directly (a whole drive in seconds, repeat scans via the USN journal); otherwise it walks the folders. The tools only read: nothing is changed or deleted, nothing is sent over the network, and the server runs only while the client that started it runs (stdio, no network port).",
+  "author": {
+    "name": "e313373",
+    "url": "https://github.com/e313373"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/e313373/FastScanner"
+  },
+  "homepage": "https://github.com/e313373/FastScanner",
+  "documentation": "https://github.com/e313373/FastScanner#mcp-server-for-ai-agents",
+  "support": "https://github.com/e313373/FastScanner/issues",
+  "icon": "icon.png",
+  "license": "MIT",
+  "keywords": ["disk usage", "disk space", "ntfs", "mft", "windows", "file search", "du"],
+  "server": {
+    "type": "binary",
+    "entry_point": "server/fsscan.exe",
+    "mcp_config": {
+      "command": "${__dirname}/server/fsscan.exe",
+      "args": ["mcp"]
+    }
+  },
+  "tools": [
+    {
+      "name": "disk_usage_top",
+      "description": "Largest folders under a folder or drive, as a tree with sizes and file counts."
+    },
+    {
+      "name": "find_files",
+      "description": "Find files or folders by name pattern, minimum size and modification age, largest first."
+    },
+    {
+      "name": "list_files",
+      "description": "List files under a folder with their sizes (limited, marks truncation)."
+    }
+  ],
+  "tools_generated": false,
+  "compatibility": {
+    "platforms": ["win32"]
+  }
+}
