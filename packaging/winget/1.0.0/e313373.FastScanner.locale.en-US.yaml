@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.28.0.schema.json
 PackageIdentifier: e313373.FastScanner
 PackageVersion: 1.0.0
 PackageLocale: en-US
@@ -28,4 +28,4 @@ Tags:
 - file-search
 ReleaseNotesUrl: https://github.com/e313373/FastScanner/releases/tag/v1.0.0
 ManifestType: defaultLocale
-ManifestVersion: 1.9.0
+ManifestVersion: 1.28.0

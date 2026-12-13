@@ -9,6 +9,9 @@ fraction of a second. A console version, `fsscan.exe`, gives the same data to sc
   admin rights it still works by walking the folders.
 - **Download:** `FastScanner.exe` and `fsscan.exe` from the Releases page; no installer, no
   dependencies. Windows SmartScreen may warn on first start because the files are not signed.
+  Each release file carries a GitHub build attestation: `gh attestation verify <file> --repo e313373/FastScanner`.
+- **Scoop:** `scoop install https://raw.githubusercontent.com/e313373/FastScanner/main/packaging/scoop/fastscanner.json`
+  (winget: submitted, pending review).
 
 ## Performance
 Measured on one machine: Intel Core i5-13600KF, Windows 11; C: is an NVMe SSD, D: and G: are SATA
