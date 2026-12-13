@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+  <metadata>
+    <id>fastscanner</id>
+    <version>1.0.0</version>
+    <title>Fast Scanner</title>
+    <authors>e313373</authors>
+    <owners>e313373</owners>
+    <projectUrl>https://github.com/e313373/FastScanner</projectUrl>
+    <projectSourceUrl>https://github.com/e313373/FastScanner</projectSourceUrl>
+    <packageSourceUrl>https://github.com/e313373/FastScanner/tree/main/packaging/chocolatey</packageSourceUrl>
+    <docsUrl>https://github.com/e313373/FastScanner#readme</docsUrl>
+    <bugTrackerUrl>https://github.com/e313373/FastScanner/issues</bugTrackerUrl>
+    <releaseNotes>https://github.com/e313373/FastScanner/releases/tag/v1.0.0</releaseNotes>
+    <licenseUrl>https://github.com/e313373/FastScanner/blob/main/LICENSE</licenseUrl>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <tags>disk-usage disk-space disk-analyzer ntfs mft du sunburst cli file-search portable</tags>
+    <summary>Fast disk usage viewer for Windows that reads the NTFS MFT directly, with a sunburst GUI and the fsscan CLI.</summary>
+    <description><![CDATA[Fast Scanner shows what takes space on your drives as a sunburst chart.
+
+As administrator it reads the NTFS master file table directly, so a whole drive with millions of files is scanned in a few seconds, and repeat scans follow the USN change journal in under a second. Without admin rights, or on non-NTFS drives, it walks the folders in parallel.
+
+The console tool `fsscan` (`top`, `find`, `list`; table, tsv, csv or json output) gives the same data to scripts and AI agents. See `fsscan --help`.
+
+The package installs both `FastScanner.exe` (GUI) and `fsscan.exe` (CLI) on the PATH. Windows 10/11 x64.
+]]></description>
+  </metadata>
+  <files>
+    <file src="tools\**" target="tools" />
+  </files>
+</package>

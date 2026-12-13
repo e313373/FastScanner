@@ -242,6 +242,8 @@ Environment variables for bench: `MFT_DEBUG=1` - stage timings and the reason th
 the two paths); `BENCH_TOP=1` - top-level folder sizes; `BENCH_LIST=file` - dump "size -> path" of
 every file (to compare modes).
 
+AI agents: `AGENTS.md` says when and how to call `fsscan`. Package manager manifests (winget, Scoop,
+Chocolatey): `packaging/`.
 Background research and measurements: `docs/research.md`; the performance work: `docs/plans/` and
 `docs/perf/`.
 

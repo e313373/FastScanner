@@ -1,0 +1,31 @@
+{
+    "version": "1.0.0",
+    "description": "Fast disk usage viewer for Windows that reads the NTFS MFT directly: sunburst GUI and the fsscan CLI",
+    "homepage": "https://github.com/e313373/FastScanner",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/e313373/FastScanner/releases/download/v1.0.0/FastScanner-v1.0.0-win-x64.zip",
+            "hash": "8d75857b6f5cda85b7a78caa393d54ee5de2eef012c03285c4e89ea473e8f745"
+        }
+    },
+    "extract_dir": "FastScanner",
+    "bin": [
+        "fsscan.exe",
+        "FastScanner.exe"
+    ],
+    "shortcuts": [
+        [
+            "FastScanner.exe",
+            "Fast Scanner"
+        ]
+    ],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/e313373/FastScanner/releases/download/v$version/FastScanner-v$version-win-x64.zip"
+            }
+        }
+    }
+}
