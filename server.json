@@ -12,7 +12,7 @@
     {
       "registryType": "mcpb",
       "identifier": "https://github.com/e313373/FastScanner/releases/download/v1.1.0/fastscanner-1.1.0.mcpb",
-      "fileSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "fileSha256": "b9c066562205140e72f23756f8985e4a4b7ccb9ca7abe362e8933013082042e0",
       "transport": {
         "type": "stdio"
       }

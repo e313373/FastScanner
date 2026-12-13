@@ -5,8 +5,8 @@ $toolsDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
 $packageArgs = @{
   packageName    = $env:ChocolateyPackageName
   unzipLocation  = $toolsDir
-  url64bit       = 'https://github.com/e313373/FastScanner/releases/download/v1.0.0/FastScanner-v1.0.0-win-x64.zip'
-  checksum64     = 'b7c61d8cb085566bcbca29253f91b3193cc228e26dcf99790b4aefec74496091'
+  url64bit       = 'https://github.com/e313373/FastScanner/releases/download/v1.1.0/FastScanner-v1.1.0-win-x64.zip'
+  checksum64     = 'b482892a04a8b260da55340df40557521b457035f76238369dc38163fd5f54b2'
   checksumType64 = 'sha256'
 }
 Install-ChocolateyZipPackage @packageArgs

@@ -1,7 +1,7 @@
 # Package manager manifests
 
-Ready-to-submit manifests for release v1.0.0. All three download the release zip
-`FastScanner-v1.0.0-win-x64.zip` (SHA-256 `b7c61d8cb085566bcbca29253f91b3193cc228e26dcf99790b4aefec74496091`)
+Ready-to-submit manifests for the latest release. Scoop and Chocolatey are at 1.1.0; winget has 1.0.0 (submitted) and 1.1.0 (to submit once 1.0.0 is merged). All three download the release zip
+`FastScanner-v<version>-win-x64.zip` (1.1.0: SHA-256 `b482892a04a8b260da55340df40557521b457035f76238369dc38163fd5f54b2`)
 and put `fsscan` and `FastScanner` on the PATH. They work only once the repository and the release are
 public: the package managers download the zip from GitHub.
 
