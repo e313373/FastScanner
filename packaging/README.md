@@ -1,7 +1,7 @@
 # Package manager manifests
 
 Ready-to-submit manifests for release v1.0.0. All three download the release zip
-`FastScanner-v1.0.0-win-x64.zip` (SHA-256 `415135d5f3b6fc5f7486849dc5212f32327f029b217d6ea0c1133f334f6e8790`)
+`FastScanner-v1.0.0-win-x64.zip` (SHA-256 `b7c61d8cb085566bcbca29253f91b3193cc228e26dcf99790b4aefec74496091`)
 and put `fsscan` and `FastScanner` on the PATH. They work only once the repository and the release are
 public: the package managers download the zip from GitHub.
 
