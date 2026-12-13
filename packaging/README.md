@@ -1,7 +1,7 @@
 # Package manager manifests
 
 Ready-to-submit manifests for release v1.0.0. All three download the release zip
-`FastScanner-v1.0.0-win-x64.zip` (SHA-256 `8d75857b6f5cda85b7a78caa393d54ee5de2eef012c03285c4e89ea473e8f745`)
+`FastScanner-v1.0.0-win-x64.zip` (SHA-256 `415135d5f3b6fc5f7486849dc5212f32327f029b217d6ea0c1133f334f6e8790`)
 and put `fsscan` and `FastScanner` on the PATH. They work only once the repository and the release are
 public: the package managers download the zip from GitHub.
 
@@ -12,8 +12,10 @@ public: the package managers download the zip from GitHub.
 | Chocolatey | `chocolatey/` | `choco pack` builds the package | `choco push fastscanner.1.0.0.nupkg --source https://push.chocolatey.org/` with an API key from a community.chocolatey.org account; it then goes through automated checks and human moderation |
 
 ## For a new release
-1. Build, zip as `FastScanner-v<version>-win-x64.zip` with the files under a top-level `FastScanner\` folder.
-2. Get the hash: `(Get-FileHash <zip> -Algorithm SHA256).Hash`.
+1. Push a tag `v<version>`: GitHub Actions (`.github/workflows/build.yml`) builds the exes, zips them as
+   `FastScanner-v<version>-win-x64.zip` and creates a draft release with the files and `SHA256SUMS.txt`.
+   Publish the draft.
+2. Take the zip hash from `SHA256SUMS.txt` in the release.
 3. Update the version, URL and hash in all three places. Scoop's `checkver` / `autoupdate` can
    do it for the Scoop manifest; `wingetcreate update e313373.FastScanner --version <version> --urls <url>`
    does it for winget.

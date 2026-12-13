@@ -230,8 +230,10 @@ read or write.
 - The MFT mode shows the NTFS system files ($MFT, $LogFile, $Extend...) - that space is really used.
 
 ## Building and debugging
-`build.bat` (needs MSVC Build Tools + Windows SDK) builds `build\bench.exe`, `fsscan.exe` and
+`build.bat` (needs Visual Studio or Build Tools with the C++ x64 tools + Windows SDK; it finds them itself) builds `build\bench.exe`, `fsscan.exe` and
 `FastScanner.exe`. If the program is running, relinking it fails (LNK1104): close the window before
+Release files are built by GitHub Actions from the tagged source (`.github/workflows/build.yml`); every
+push to `main` is built and checked the same way.
 building.
 `build\bench.exe <path> [threads] [nomft|full]` is a console speed test (`nomft` forces the folder
 walk, `full` a full MFT read without the snapshot; `0` threads means the default). It prints the
