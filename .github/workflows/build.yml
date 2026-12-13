@@ -1,0 +1,81 @@
+name: build
+
+# Builds FastScanner.exe, fsscan.exe and bench.exe from source on a clean GitHub
+# Windows runner, checks that fsscan runs, and publishes the zip as a workflow
+# artifact. On a version tag (v*) it also creates a DRAFT release with the files
+# when no release exists for that tag yet; an existing release is never touched.
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    permissions:
+      contents: write        # create the draft release on a tag
+      id-token: write        # build provenance attestation
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        shell: cmd
+        run: build.bat
+
+      - name: Smoke test fsscan
+        shell: pwsh
+        run: |
+          .\fsscan.exe --help | Select-Object -First 1
+          $r = .\fsscan.exe top $env:GITHUB_WORKSPACE --depth 1 --format json -q | ConvertFrom-Json
+          if ($r.command -ne 'top' -or $r.total_files -lt 10) { throw "unexpected fsscan output" }
+          "fsscan: mode=$($r.mode) files=$($r.total_files) size=$($r.total_size)"
+          .\fsscan.exe find $env:GITHUB_WORKSPACE "*.cpp" --format json -q | ConvertFrom-Json | ForEach-Object { if ($_.count -lt 5) { throw "find found too few .cpp files" } }
+
+      - name: Package
+        id: pkg
+        shell: pwsh
+        run: |
+          $ver = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0,7))" }
+          $name = "FastScanner-$ver-win-x64"
+          New-Item -ItemType Directory -Force dist\FastScanner | Out-Null
+          Copy-Item FastScanner.exe, fsscan.exe, install.cmd, uninstall.cmd, LICENSE, README.md dist\FastScanner\
+          Compress-Archive -Path dist\FastScanner -DestinationPath "dist\$name.zip"
+          Copy-Item FastScanner.exe, fsscan.exe dist\
+          Get-ChildItem dist -File | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_.FullName).Hash.ToLower(), $_.Name } | Tee-Object dist\SHA256SUMS.txt
+          "name=$name" >> $env:GITHUB_OUTPUT
+
+      - name: Attest build provenance
+        # Artifact attestations are free for public repositories only.
+        if: ${{ !github.event.repository.private && github.event_name != 'pull_request' }}
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.zip
+            dist/FastScanner.exe
+            dist/fsscan.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pkg.outputs.name }}
+          path: |
+            dist/*.zip
+            dist/FastScanner.exe
+            dist/fsscan.exe
+            dist/SHA256SUMS.txt
+
+      - name: Draft release for a new tag
+        if: ${{ github.ref_type == 'tag' }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view $env:GITHUB_REF_NAME 2>$null
+          if ($LASTEXITCODE -eq 0) { "Release $env:GITHUB_REF_NAME already exists; its files are left as they are."; exit 0 }
+          gh release create $env:GITHUB_REF_NAME --draft --verify-tag --title "Fast Scanner $env:GITHUB_REF_NAME" --generate-notes (Get-ChildItem dist -File).FullName
