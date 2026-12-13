@@ -3,6 +3,8 @@ import json
 import subprocess
 import sys
 
+sys.stdout.reconfigure(errors="backslashreplace")  # CI consoles may not print every name
+
 exe, folder = sys.argv[1], sys.argv[2]
 uni = sys.argv[3] if len(sys.argv) > 3 else None
 META = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
