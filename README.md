@@ -252,5 +252,22 @@ Chocolatey): `packaging/`.
 Background research and measurements: `docs/research.md`; the performance work: `docs/plans/` and
 `docs/perf/`.
 
+## Code signing policy
+Release files are built only by GitHub Actions from the tagged source (`.github/workflows/build.yml`)
+and carry a GitHub build provenance attestation. They are not code-signed yet; free code signing for
+this open source project has been requested from SignPath Foundation.
+
+Team roles:
+- Committers and reviewers: [e313373](https://github.com/e313373)
+- Approvers (every release): [e313373](https://github.com/e313373)
+
+Changes from people outside the team are reviewed before they are merged.
+
+## Privacy
+This program will not transfer any information to other networked systems unless specifically
+requested by the user or the person installing or operating it. It keeps its MFT snapshots only on the
+local disk (`%LOCALAPPDATA%\FastScanner`, see "Snapshots and the change journal" above), and the only system change it makes is
+the optional Explorer context menu entry written by `install.cmd` and removed by `uninstall.cmd`.
+
 ## License
 MIT, see `LICENSE`.
