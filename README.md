@@ -1,5 +1,7 @@
 # Fast Scanner
 
+[![e313373/FastScanner MCP server](https://glama.ai/mcp/servers/e313373/FastScanner/badges/score.svg)](https://glama.ai/mcp/servers/e313373/FastScanner)
+
 A fast disk usage viewer for Windows: a sunburst chart of what takes space on your drives, in the
 spirit of Scanner 2.13 by Steffen Gerlach. On NTFS it reads the master file table (MFT) directly,
 so a whole drive with two million files is scanned in a few seconds, and repeat scans take a
